@@ -20,6 +20,9 @@ const btnUndo = document.getElementById('btn-undo') as HTMLButtonElement;
 const btnReset = document.getElementById('btn-reset') as HTMLButtonElement;
 const btnHint = document.getElementById('btn-hint') as HTMLButtonElement;
 const btnNext = document.getElementById('btn-next') as HTMLButtonElement;
+const btnPause = document.getElementById('pause-btn') as HTMLButtonElement;
+const btnResume = document.getElementById('btn-resume') as HTMLButtonElement;
+const pauseOverlay = document.getElementById('pause-overlay')!;
 
 const MAX_LEVELS = 3;
 
@@ -31,6 +34,8 @@ game.setCallbacks({
     connectedCountEl.textContent = '0';
     progressFillEl.style.width = '0%';
     completeModal.classList.remove('show');
+    pauseOverlay.classList.remove('show');
+    btnPause.textContent = '⏸ 暂停';
 
     hintTitleEl.textContent = `关卡 ${level.id}: ${level.name}`;
     hintTextEl.textContent = '寻找闪烁频率成倍数关系的恒星，从一颗星拖动到另一颗星连接它们';
@@ -63,11 +68,21 @@ game.setCallbacks({
     modalTitleEl.textContent = `✨ ${creatureNameEl.textContent} 降临 ✨`;
     modalDescEl.textContent = desc;
     completeModal.classList.add('show');
+    pauseOverlay.classList.remove('show');
 
     if (game.getCurrentLevel() >= MAX_LEVELS) {
       btnNext.textContent = '重新开始';
     } else {
       btnNext.textContent = '下一关';
+    }
+  },
+  onPauseChange: (paused: boolean) => {
+    if (paused) {
+      pauseOverlay.classList.add('show');
+      btnPause.textContent = '▶ 继续';
+    } else {
+      pauseOverlay.classList.remove('show');
+      btnPause.textContent = '⏸ 暂停';
     }
   }
 });
@@ -87,14 +102,41 @@ btnHint.addEventListener('click', () => {
   btnHint.textContent = showing ? '隐藏频率' : '显示频率';
 });
 
+btnPause.addEventListener('click', () => {
+  game.togglePause();
+});
+
+btnResume.addEventListener('click', () => {
+  game.resume();
+});
+
 btnNext.addEventListener('click', async () => {
   const nextLevel = game.getCurrentLevel() >= MAX_LEVELS
     ? 1
     : game.getCurrentLevel() + 1;
 
   completeModal.classList.remove('show');
+  pauseOverlay.classList.remove('show');
   btnHint.textContent = '显示频率';
   await game.loadLevel(nextLevel);
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && !game.isPaused()) {
+    game.pause();
+  }
+});
+
+window.addEventListener('blur', () => {
+  if (!game.isPaused()) {
+    game.pause();
+  }
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' || e.key === 'p' || e.key === 'P') {
+    game.togglePause();
+  }
 });
 
 async function init(): Promise<void> {

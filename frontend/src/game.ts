@@ -21,6 +21,18 @@ import {
 const SNAP_DISTANCE = 35;
 const SAMPLE_INTERVAL = 16;
 
+interface TrackedAnimation {
+  id: number;
+  type: 'fadeOut' | 'appear' | 'undoFade';
+  startTime: number;
+  pausedAt: number | null;
+  pauseAccumulator: number;
+  conn: Connection;
+  duration: number;
+  startOpacity: number;
+  cancelled: boolean;
+}
+
 export class Game {
   private canvas: HTMLCanvasElement;
   private renderer: Renderer;
@@ -30,6 +42,10 @@ export class Game {
   private animationFrameId: number = 0;
   private listeners: Array<() => void> = [];
   private completionTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  private trackedAnimations: Map<number, TrackedAnimation> = new Map();
+  private nextAnimationId: number = 1;
+  private removeTimeouts: Map<number, ReturnType<typeof setTimeout>> = new Map();
+  private onPauseChange?: (paused: boolean) => void;
 
   private onLevelChange?: (level: LevelData) => void;
   private onProgressChange?: (current: number, total: number) => void;
@@ -49,6 +65,7 @@ export class Game {
       time: 0,
       showFrequencies: false,
       isComplete: false,
+      isPaused: false,
       snapTargetId: null
     };
 
@@ -70,10 +87,56 @@ export class Game {
     onLevelChange?: (level: LevelData) => void;
     onProgressChange?: (current: number, total: number) => void;
     onComplete?: (desc: string) => void;
+    onPauseChange?: (paused: boolean) => void;
   }): void {
     this.onLevelChange = callbacks.onLevelChange;
     this.onProgressChange = callbacks.onProgressChange;
     this.onComplete = callbacks.onComplete;
+    this.onPauseChange = callbacks.onPauseChange;
+  }
+
+  isPaused(): boolean {
+    return this.state.isPaused;
+  }
+
+  pause(): void {
+    if (this.state.isPaused || this.state.isComplete) return;
+    this.state.isPaused = true;
+    this.state.drawState = this.createEmptyDrawState();
+    this.state.snapTargetId = null;
+
+    this.trackedAnimations.forEach(anim => {
+      if (anim.pausedAt === null && !anim.cancelled) {
+        anim.pausedAt = performance.now();
+      }
+    });
+
+    this.onPauseChange?.(true);
+  }
+
+  resume(): void {
+    if (!this.state.isPaused) return;
+    this.state.isPaused = false;
+    const now = performance.now();
+    this.lastTime = now;
+
+    this.trackedAnimations.forEach(anim => {
+      if (anim.pausedAt !== null && !anim.cancelled) {
+        anim.pauseAccumulator += now - anim.pausedAt;
+        anim.pausedAt = null;
+      }
+    });
+
+    this.onPauseChange?.(false);
+  }
+
+  togglePause(): boolean {
+    if (this.state.isPaused) {
+      this.resume();
+    } else {
+      this.pause();
+    }
+    return this.state.isPaused;
   }
 
   private resize(): void {
@@ -138,7 +201,7 @@ export class Game {
   }
 
   private handleMouseDown(e: MouseEvent): void {
-    if (this.state.isComplete) return;
+    if (this.state.isComplete || this.state.isPaused) return;
 
     const pos = this.getCanvasPos(e);
     const anchor = this.findNearestAnchor(pos);
@@ -155,6 +218,8 @@ export class Game {
   }
 
   private handleMouseMove(e: MouseEvent): void {
+    if (this.state.isPaused) return;
+
     const pos = this.getCanvasPos(e);
 
     if (this.state.drawState.isDrawing) {
@@ -229,9 +294,7 @@ export class Game {
           this.state.completedEdges.add(edgeKey);
           this.checkCompletion();
         } else {
-          setTimeout(() => {
-            this.removeConnection(startId, endId);
-          }, 1500);
+          this.scheduleRemoval(startId, endId, 1500);
         }
       }
     }
@@ -240,23 +303,64 @@ export class Game {
     this.state.snapTargetId = null;
   }
 
-  private animateConnection(conn: Connection): void {
-    const duration = 600;
-    const startTime = performance.now();
+  private getEffectiveTime(anim: TrackedAnimation): number {
+    const now = anim.pausedAt !== null ? anim.pausedAt : performance.now();
+    return now - anim.startTime - anim.pauseAccumulator;
+  }
 
-    const animate = () => {
-      const elapsed = performance.now() - startTime;
-      const t = clamp(elapsed / duration, 0, 1);
-      const eased = 1 - Math.pow(1 - t, 3);
+  private runTrackedAnimation(
+    anim: TrackedAnimation,
+    updateFn: (t: number, anim: TrackedAnimation) => void,
+    onComplete?: (anim: TrackedAnimation) => void
+  ): void {
+    const step = () => {
+      if (anim.cancelled) {
+        this.trackedAnimations.delete(anim.id);
+        return;
+      }
 
-      conn.opacity = eased;
-      conn.glowIntensity = eased;
+      if (anim.pausedAt !== null || this.state.isPaused) {
+        this.animationFrameId = requestAnimationFrame(step);
+        return;
+      }
+
+      const effective = this.getEffectiveTime(anim);
+      const t = clamp(effective / anim.duration, 0, 1);
+      updateFn(t, anim);
 
       if (t < 1) {
-        requestAnimationFrame(animate);
+        this.animationFrameId = requestAnimationFrame(step);
+      } else {
+        this.trackedAnimations.delete(anim.id);
+        onComplete?.(anim);
       }
     };
-    animate();
+    this.animationFrameId = requestAnimationFrame(step);
+  }
+
+  private animateConnection(conn: Connection): void {
+    const animId = this.nextAnimationId++;
+    const anim: TrackedAnimation = {
+      id: animId,
+      type: 'appear',
+      startTime: performance.now(),
+      pausedAt: this.state.isPaused ? performance.now() : null,
+      pauseAccumulator: 0,
+      conn,
+      duration: 600,
+      startOpacity: 0,
+      cancelled: false
+    };
+    this.trackedAnimations.set(animId, anim);
+
+    this.runTrackedAnimation(
+      anim,
+      (t) => {
+        const eased = 1 - Math.pow(1 - t, 3);
+        conn.opacity = eased;
+        conn.glowIntensity = eased;
+      }
+    );
   }
 
   private removeConnection(from: string, to: string): void {
@@ -265,22 +369,32 @@ export class Game {
     );
     if (idx >= 0) {
       const conn = this.state.connections[idx];
-      const duration = 400;
-      const startOpacity = conn.opacity;
-      const startTime = performance.now();
-
-      const fadeOut = () => {
-        const elapsed = performance.now() - startTime;
-        const t = clamp(elapsed / duration, 0, 1);
-        conn.opacity = startOpacity * (1 - t);
-
-        if (t < 1) {
-          requestAnimationFrame(fadeOut);
-        } else {
-          this.state.connections.splice(idx, 1);
-        }
+      const animId = this.nextAnimationId++;
+      const anim: TrackedAnimation = {
+        id: animId,
+        type: 'fadeOut',
+        startTime: performance.now(),
+        pausedAt: this.state.isPaused ? performance.now() : null,
+        pauseAccumulator: 0,
+        conn,
+        duration: 400,
+        startOpacity: conn.opacity,
+        cancelled: false
       };
-      fadeOut();
+      this.trackedAnimations.set(animId, anim);
+
+      this.runTrackedAnimation(
+        anim,
+        (t, a) => {
+          a.conn.opacity = a.startOpacity * (1 - t);
+        },
+        () => {
+          const i = this.state.connections.findIndex(
+            c => c.from === from && c.to === to
+          );
+          if (i >= 0) this.state.connections.splice(i, 1);
+        }
+      );
     }
   }
 
@@ -305,7 +419,7 @@ export class Game {
   }
 
   undoLastConnection(): void {
-    if (this.state.connections.length === 0 || this.state.isComplete) return;
+    if (this.state.connections.length === 0 || this.state.isComplete || this.state.isPaused) return;
 
     const idx = this.state.connections.length - 1;
     const conn = this.state.connections[idx];
@@ -316,22 +430,66 @@ export class Game {
       this.onProgressChange?.(this.state.completedEdges.size, this.state.levelData?.edges.length ?? 0);
     }
 
-    const duration = 300;
-    const startOpacity = conn.opacity;
-    const startTime = performance.now();
-
-    const fadeOut = () => {
-      const elapsed = performance.now() - startTime;
-      const t = clamp(elapsed / duration, 0, 1);
-      conn.opacity = startOpacity * (1 - t);
-
-      if (t < 1) {
-        requestAnimationFrame(fadeOut);
-      } else {
-        this.state.connections.splice(idx, 1);
-      }
+    const animId = this.nextAnimationId++;
+    const anim: TrackedAnimation = {
+      id: animId,
+      type: 'undoFade',
+      startTime: performance.now(),
+      pausedAt: this.state.isPaused ? performance.now() : null,
+      pauseAccumulator: 0,
+      conn,
+      duration: 300,
+      startOpacity: conn.opacity,
+      cancelled: false
     };
-    fadeOut();
+    this.trackedAnimations.set(animId, anim);
+
+    this.runTrackedAnimation(
+      anim,
+      (t, a) => {
+        a.conn.opacity = a.startOpacity * (1 - t);
+      },
+      () => {
+        const i = this.state.connections.indexOf(conn);
+        if (i >= 0) this.state.connections.splice(i, 1);
+      }
+    );
+  }
+
+  private scheduleRemoval(from: string, to: string, delayMs: number): void {
+    const animId = this.nextAnimationId++;
+    const anim: TrackedAnimation = {
+      id: animId,
+      type: 'fadeOut',
+      startTime: performance.now(),
+      pausedAt: this.state.isPaused ? performance.now() : null,
+      pauseAccumulator: 0,
+      conn: this.state.connections[this.state.connections.length - 1],
+      duration: delayMs,
+      startOpacity: 1,
+      cancelled: false
+    };
+    this.trackedAnimations.set(animId, anim);
+
+    this.runTrackedAnimation(
+      anim,
+      () => {},
+      () => {
+        this.removeConnection(from, to);
+      }
+    );
+  }
+
+  private cancelAllAnimations(): void {
+    this.trackedAnimations.forEach(anim => {
+      anim.cancelled = true;
+    });
+    this.trackedAnimations.clear();
+
+    this.removeTimeouts.forEach(timeoutId => {
+      clearTimeout(timeoutId);
+    });
+    this.removeTimeouts.clear();
   }
 
   resetLevel(): void {
@@ -340,9 +498,12 @@ export class Game {
       this.completionTimeoutId = null;
     }
 
+    this.cancelAllAnimations();
+
     this.state.connections = [];
     this.state.completedEdges = new Set();
     this.state.isComplete = false;
+    this.state.isPaused = false;
     this.state.drawState = this.createEmptyDrawState();
     this.state.snapTargetId = null;
     this.onProgressChange?.(0, this.state.levelData?.edges.length ?? 0);
@@ -359,6 +520,8 @@ export class Game {
       this.completionTimeoutId = null;
     }
 
+    this.cancelAllAnimations();
+
     const data = await getLevel(levelId);
     if (!data) return false;
 
@@ -367,6 +530,7 @@ export class Game {
     this.state.connections = [];
     this.state.completedEdges = new Set();
     this.state.isComplete = false;
+    this.state.isPaused = false;
     this.state.rotationOffset = 0;
     this.state.drawState = this.createEmptyDrawState();
     this.state.snapTargetId = null;
@@ -395,8 +559,14 @@ export class Game {
 
   private loop(): void {
     const now = performance.now();
-    const delta = (now - this.lastTime) / 1000;
-    this.lastTime = now;
+    let delta: number;
+    if (this.state.isPaused) {
+      delta = 0;
+      this.lastTime = now;
+    } else {
+      delta = (now - this.lastTime) / 1000;
+      this.lastTime = now;
+    }
 
     try {
       this.update(delta);
@@ -409,6 +579,13 @@ export class Game {
   }
 
   private update(delta: number): void {
+    if (this.state.isPaused) {
+      this.state.connections.forEach(c => {
+        c.opacity = Math.min(c.opacity, 1);
+      });
+      return;
+    }
+
     this.state.time += delta;
 
     if (this.state.levelData) {
@@ -485,6 +662,7 @@ export class Game {
 
   destroy(): void {
     this.stop();
+    this.cancelAllAnimations();
     if (this.completionTimeoutId) {
       clearTimeout(this.completionTimeoutId);
       this.completionTimeoutId = null;

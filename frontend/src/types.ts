@@ -76,6 +76,7 @@ export interface GameState {
   time: number;
   showFrequencies: boolean;
   isComplete: boolean;
+  isPaused: boolean;
   snapTargetId: string | null;
 }
 
